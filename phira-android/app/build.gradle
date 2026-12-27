@@ -143,7 +143,7 @@ android {
     buildToolsVersion '35.0.0'
 
     defaultConfig {
-        applicationId 'org.flos.phirapro'
+        applicationId 'org.flos.phirapro.pro19'
         minSdk 22
         // 28 而不是 33：Android 10 起对 targetSdk >= 29 的应用禁止执行
         // 自己数据目录里的文件（W^X）。谱面渲染要靠拉起打包进来的 ffmpeg
