@@ -35,7 +35,7 @@ final class ApkSignatureVerifier {
                 fingerprint.append(Character.forDigit((value & 0xff) >>> 4, 16));
                 fingerprint.append(Character.forDigit(value & 0xf, 16));
             }
-            return OFFICIAL_CERT_SHA256.contentEquals(fingerprint);
+            return TRUSTED_CERT_SHA256.contentEquals(fingerprint);
         } catch (Exception | LinkageError ignored) {
             return false;
         }
