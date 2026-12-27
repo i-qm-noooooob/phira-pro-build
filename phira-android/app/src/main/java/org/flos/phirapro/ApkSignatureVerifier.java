@@ -9,8 +9,8 @@ import android.os.Build;
 import java.security.MessageDigest;
 
 final class ApkSignatureVerifier {
-    private static final String OFFICIAL_CERT_SHA256 =
-            "3a513ba2bf0f73e642043fcabfc5529d60718f66ae60fd31f8b4d37d72d65bd2";
+    private static final String TRUSTED_CERT_SHA256 =
+            "e4271cd75637356c6e6b7e76346843e085533438b7183ef49233ac212dbfe2d7";
 
     private ApkSignatureVerifier() {}
 
