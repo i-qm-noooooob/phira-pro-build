@@ -1,6 +1,6 @@
 name: Build Android APK
 
-# Build standalone Pro-19 APK on its own branch; also callable by Release workflow.
+# Build standalone Pro-19 APK on its own branch; push to pro-19 triggers this build.
 on:
   push:
     branches:
