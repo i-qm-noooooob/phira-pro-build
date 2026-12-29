@@ -9,7 +9,7 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import quad_native.QuadNative;
 
-/** 由系统「打开方式 → 导入到 Phira Pro」拉起（谱面包）。 */
+/** Receives chart archives from Android file managers and sharing apps. */
 public class ImportActivity extends AppCompatActivity {
 
     private static final String TAG = "SAPP";
@@ -17,27 +17,33 @@ public class ImportActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
-        Uri data = getIntent() != null ? getIntent().getData() : null;
+        Uri data = getIncomingUri(getIntent());
         if (data == null) {
+            Log.w(TAG, "ImportActivity started without a readable URI");
             finish();
             return;
         }
         try {
-            sendFileToNative(data);
+            String path = UriFiles.materialize(this, data);
+            if (path == null) throw new IllegalStateException("Cannot read external file: " + data);
+            QuadNative.setChosenFile(path);
             QuadNative.markImport();
-            startActivity(new Intent(this, MainActivity.class));
-            finish();
+            startActivity(new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         } catch (Throwable e) {
-            Log.e(TAG, "Failed to import", e);
+            Log.e(TAG, "Failed to import chart from " + data, e);
+        } finally {
+            finish();
         }
     }
 
-    private void sendFileToNative(Uri uri) {
-        String path = UriFiles.materialize(this, uri);
-        if (path == null) {
-            throw new IllegalStateException("cannot read " + uri);
+    private static Uri getIncomingUri(Intent intent) {
+        if (intent == null) return null;
+        String action = intent.getAction();
+        if (Intent.ACTION_SEND.equals(action)) {
+            Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream instanceof Uri) return (Uri) stream;
         }
-        QuadNative.setChosenFile(path);
+        return intent.getData();
     }
 }
