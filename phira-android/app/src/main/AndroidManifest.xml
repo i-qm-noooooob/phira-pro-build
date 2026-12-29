@@ -10,6 +10,7 @@
         android:networkSecurityConfig="@xml/editor_network_security"
         tools:replace="android:networkSecurityConfig"
         android:allowBackup="true"
+        android:allowAudioPlaybackCapture="true"
         android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
         android:isGame="true"
@@ -23,7 +24,6 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <!-- 主界面：拉起后把控制权交给 libphira.so -->
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density|uiMode"
@@ -37,7 +37,6 @@
             </intent-filter>
         </activity>
 
-        <!-- 「打开方式 → 导入到 Phira Pro」 -->
         <activity
             android:name=".ImportActivity"
             android:excludeFromRecents="true"
@@ -56,9 +55,13 @@
                 <data android:host="*" />
                 <data android:pathPattern=".*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
-        <!-- 「打开方式 → 导入到 Phira Pro（资源包）」 -->
         <activity
             android:name=".ImportRespackActivity"
             android:excludeFromRecents="true"
@@ -76,6 +79,11 @@
                 <data android:mimeType="*/*" />
                 <data android:host="*" />
                 <data android:pathPattern=".*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
     </application>
