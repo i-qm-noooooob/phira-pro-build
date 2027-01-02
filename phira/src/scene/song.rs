@@ -947,8 +947,8 @@ impl SongScene {
             if !self.replay_rules.iter().any(|(k, _)| k == &key) {
                 let label = format!(
                     "{} · {}",
-                    rec.replay_mode.as_deref().unwrap_or("规则未记录"),
-                    rec.replay_speed.map_or("速度未记录".into(), |s| format!("{s:.2}×"))
+                    rec.replay_mode.as_deref().unwrap_or("Rules not recorded"),
+                    rec.replay_speed.map_or("Speed not recorded".into(), |s| format!("{s:.2}×"))
                 );
                 self.replay_rules.push((key, label));
             }
@@ -956,7 +956,7 @@ impl SongScene {
         let labels: Vec<_> = self.replay_rules.iter().map(|(_, label)| label.clone()).collect();
         for (i, (_, label)) in self.replay_rules.iter_mut().enumerate() {
             if labels.iter().filter(|other| *other == &labels[i]).count() > 1 {
-                *label = format!("{} · 配置{}", labels[i], i + 1);
+                *label = format!("{} · config {}", labels[i], i + 1);
             }
         }
         recs.retain(|r| {
@@ -1089,17 +1089,11 @@ impl SongScene {
 
     fn launch(&mut self, mode: GameMode, force_unlock: bool) -> Result<()> {
         if self.selection_only_detail {
-            show_message("请返回选谱列表选择谱面").warn();
+            show_message("Go back to the song list and choose a chart").warn();
             return Ok(());
         }
         let local_path = self.local_path.as_ref().unwrap();
-        let is_unlock = force_unlock
-            || (mode == GameMode::Normal
-                && get_data()
-                    .charts
-                    .iter()
-                    .find(|it| it.local_path == *local_path)
-                    .is_some_and(|it| it.info.has_unlock && !it.played_unlock));
+        let is_unlock = force_unlock || (mode == GameMode::Normal && Self::needs_unlock(local_path));
 
         // 登记本次谱面元信息，供回放录制写入（下载 URL 内容寻址，可定位到当前版本）。
         crate::replay::set_next_chart_meta(
@@ -1111,6 +1105,24 @@ impl SongScene {
             Self::global_launch(self.info.id, local_path, self.mods, mode, Some(self.background.clone()), self.record.clone(), is_unlock)?;
 
         Ok(())
+    }
+
+    fn needs_unlock(path: &str) -> bool {
+        get_data()
+            .charts
+            .iter()
+            .find(|it| it.local_path == path)
+            .is_some_and(|it| it.info.has_unlock && !it.played_unlock)
+    }
+
+    /// Direct menu launch uses the same chart mods, normal play, unlock, upload,
+    /// replay and local record pipeline as the native detail page.
+    pub(crate) fn launch_from_library(chart: &crate::data::LocalChart, mods: Option<Mods>) -> Result<LocalSceneTask> {
+        let path = &chart.local_path;
+        let id = path.strip_prefix("download/").and_then(|id| id.parse().ok()).or(chart.info.id);
+        let record = chart.record.clone().or_else(|| get_data().local_records.get(path).cloned().flatten());
+        crate::replay::set_next_chart_meta(None, chart.info.chart_updated.map(|it| it.timestamp_millis()));
+        Self::global_launch(id, path, mods.unwrap_or(chart.mods), GameMode::Normal, None, record, Self::needs_unlock(path))
     }
 
     #[must_use = "futures do nothing unless you `.await` or poll them"]
@@ -1407,12 +1419,12 @@ impl SongScene {
         let layout = leaderboard_view::header(ui, width, height, &self.info.name, source, self.ldb_mode, rt, &mut self.ldb_controls);
         if local {
             self.replay_manage_btn
-                .render_text(ui, Rect::new(0.035, layout.metric_y, (width - 0.09) / 3., 0.055), rt, "导入 / 管理回放", 0.34, false);
+                .render_text(ui, Rect::new(0.035, layout.metric_y, (width - 0.09) / 3., 0.055), rt, "Import / manage replays", 0.34, false);
             self.replay_filter_btn.render_text(
                 ui,
                 Rect::new(0.045 + (width - 0.09) / 3., layout.metric_y, (width - 0.09) / 3., 0.055),
                 rt,
-                ["全部", "自己", "导入"][self.replay_filter as usize],
+                ["All", "Mine", "Imported"][self.replay_filter as usize],
                 0.34,
                 false,
             );
@@ -1420,7 +1432,7 @@ impl SongScene {
                 .replay_rule
                 .as_ref()
                 .and_then(|key| self.replay_rules.iter().find(|(k, _)| k == key))
-                .map_or("全部规则", |(_, label)| label.as_str());
+                .map_or("All rules", |(_, label)| label.as_str());
             self.replay_rules_btn.render_text(
                 ui,
                 Rect::new(0.055 + 2. * (width - 0.09) / 3., layout.metric_y, (width - 0.09) / 3., 0.055),
@@ -1519,7 +1531,7 @@ impl SongScene {
                                             rank: None,
                                             name: rec.replay_player.clone().unwrap_or_else(|| {
                                                 if rec.replay_imported {
-                                                    "未记录".into()
+                                                    "Not recorded".into()
                                                 } else {
                                                     name
                                                 }
@@ -1531,23 +1543,23 @@ impl SongScene {
                                                 me.map_or_else(|| Err(self.icons.user.clone()), |id| UserManager::opt_avatar(id, &self.icons.user))
                                             },
                                             metric: if rec.replay_result_unknown {
-                                                "成绩未记录".into()
+                                                "Score not recorded".into()
                                             } else {
                                                 format!("{:07}", rec.score)
                                             },
                                             detail: format!(
                                                 "{} · {} · {} · {}",
-                                                rec.replay_mode.as_deref().unwrap_or("规则未记录"),
-                                                rec.replay_speed.map_or("速度未记录".into(), |s| format!("{s:.2}×")),
+                                                rec.replay_mode.as_deref().unwrap_or("Rules not recorded"),
+                                                rec.replay_speed.map_or("Speed not recorded".into(), |s| format!("{s:.2}×")),
                                                 if rec.replay_result_unknown {
-                                                    "成绩未记录".into()
+                                                    "Score not recorded".into()
                                                 } else {
                                                     format!("{:.2}%", rec.accuracy * 100.)
                                                 },
-                                                if rec.time > 0 { rec.time_text() } else { "时间未记录".into() }
+                                                if rec.time > 0 { rec.time_text() } else { "Time not recorded".into() }
                                             ),
                                             source: if rec.replay_imported {
-                                                "导入回放".into()
+                                                "Import replay".into()
                                             } else {
                                                 tl!("ldb-local").into_owned()
                                             },
@@ -2050,7 +2062,36 @@ impl SongScene {
     }
 }
 
+impl SongScene {
+    fn busy(&self) -> bool {
+        self.scene_task.is_some()
+            || self.save_task.is_some()
+            || self.upload_task.is_some()
+            || self.review_task.is_some()
+            || self.edit_tags_task.is_some()
+            || self.rate_task.is_some()
+            || self.overwrite_task.is_some()
+            || self.update_cksum_task.is_some()
+            || self.toggle_fav_task.is_some()
+            || self.export_task.is_some()
+            || self.autocomplete_task.is_some()
+    }
+}
+
 impl Scene for SongScene {
+    fn plugin_overlay(&self, _tm: &TimeManager) -> Option<prpr::extensions::Overlay> {
+        (self.tr_start.is_nan()
+            && !self.side_enter_time.is_finite()
+            && !self.sf.transiting()
+            && !self.busy()
+            && self.downloading.is_none()
+            && !self.menu.showing()
+            && !self.fav_menu.showing()
+            && !self.rate_dialog.showing()
+            && !self.tags.showing())
+        .then_some(prpr::extensions::Overlay::Song)
+    }
+
     fn on_result(&mut self, tm: &mut TimeManager, res: Box<dyn Any>) -> Result<()> {
         if let Some(&overrides) = res.downcast_ref::<prpr::practice::Overrides>() {
             if get_data().config.practice_overrides != overrides {
@@ -2183,18 +2224,7 @@ impl Scene for SongScene {
 
     fn touch(&mut self, tm: &mut TimeManager, touch: &Touch) -> Result<bool> {
         let t = tm.now() as f32;
-        if self.scene_task.is_some()
-            || self.save_task.is_some()
-            || self.upload_task.is_some()
-            || self.review_task.is_some()
-            || self.edit_tags_task.is_some()
-            || self.rate_task.is_some()
-            || self.overwrite_task.is_some()
-            || self.update_cksum_task.is_some()
-            || self.toggle_fav_task.is_some()
-            || self.export_task.is_some()
-            || self.autocomplete_task.is_some()
-        {
+        if self.busy() {
             return Ok(true);
         }
         if let Some(dl) = &mut self.downloading {
@@ -2404,7 +2434,7 @@ impl Scene for SongScene {
         }
         if self.scene_task.is_none() && self.next_scene.is_none() && self.play_btn.touch(touch, t) {
             if self.selection_only_detail {
-                show_message("请返回选谱列表选择谱面").warn();
+                show_message("Go back to the song list and choose a chart").warn();
                 return Ok(true);
             }
             if self.local_path.is_some() {
@@ -2489,7 +2519,7 @@ impl Scene for SongScene {
                 }
                 Err(err) => {
                     warn!(?err, "failed to analyze selected chart with plugins");
-                    show_error(err.context("谱面插件分析失败"));
+                    show_error(err.context("Chart plugin analysis failed"));
                 }
             }
         }

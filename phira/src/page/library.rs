@@ -1,4 +1,5 @@
 prpr_l10n::tl_file!("library");
+mod browser;
 
 use super::{CollectionPage, FavoritesPage, NextPage, Page, SharedState};
 use crate::{
@@ -97,6 +98,8 @@ type OnlineTaskResult = (Vec<ChartDisplayItem>, Vec<Chart>, u64);
 type OnlineTask = Task<Result<OnlineTaskResult>>;
 
 pub struct LibraryPage {
+    native_only: bool,
+    browser: Option<browser::Browser>,
     tabs: Tabs<ChartList>,
 
     current_page: u64,
@@ -181,6 +184,15 @@ pub struct LibraryPage {
 }
 
 impl LibraryPage {
+    fn busy(&self) -> bool {
+        self.sync_fav_task.is_some()
+            || self.export_task.is_some()
+            || self.multi_create_fav_task.is_some()
+            || self.manage_fav_pre_task.is_some()
+            || self.manage_fav_task.is_some()
+            || self.refresh_local_fav_task.is_some()
+    }
+
     fn exit_course(&mut self) {
         self.course_selection = None;
         self.course_start.invalidate();
@@ -195,6 +207,8 @@ impl LibraryPage {
         let icon_star = icons.star.clone();
         let new_list = |ty| ChartList::new(ty, Arc::clone(&icons), rank_icons.clone());
         Ok(Self {
+            native_only: false,
+            browser: None,
             tabs: Tabs::new([
                 (new_list(ChartListType::Local), || tl!("local")),
                 (new_list(ChartListType::Ranked), || ttl!("chart-ranked")),
@@ -283,6 +297,12 @@ impl LibraryPage {
         })
     }
 
+    pub(crate) fn native_only(mut self) -> Self {
+        self.native_only = true;
+        self.browser = crate::plugins::ui::native_background().map(browser::Browser::new);
+        self
+    }
+
     pub fn new_render_picker(icons: Arc<Icons>, rank_icons: [SafeTexture; 8]) -> Result<Self> {
         let mut page = Self::new(icons, rank_icons)?;
         page.render_picker = true;
@@ -304,7 +324,8 @@ impl LibraryPage {
     }
 
     fn descending(&self) -> bool {
-        self.order_direction.unwrap_or(matches!(self.current_order, ChartOrder::Default | ChartOrder::Rating))
+        self.order_direction
+            .unwrap_or(matches!(self.current_order, ChartOrder::Default | ChartOrder::Rating))
     }
 
     fn order_label(&self, order: ChartOrder) -> Cow<'static, str> {
@@ -515,7 +536,7 @@ impl LibraryPage {
         self.order_meta_menu.set_options(vec![
             tl!("order-by", "order" => order),
             tl!("order-direction", "direction" => direction),
-            format!("筛选：{}", ["全部", "未游玩", "已游玩", "未全连"][self.played_filter]),
+            format!("{} · {}", tl!("browser-filter"), self.played_label()),
         ]);
     }
 
@@ -773,7 +794,34 @@ mod ohos_export {
     }
 }
 
+fn visible(component: &str) -> bool {
+    use crate::plugins::ui::hidden;
+    !hidden("library", component) && (!matches!(component, "import" | "fav" | "order" | "search" | "multi" | "close") || !hidden("library", "topbar"))
+}
+
 impl Page for LibraryPage {
+    fn themed(&self) -> bool {
+        self.browser.is_some()
+    }
+
+    fn plugin_page(&self, _s: &SharedState) -> Option<crate::hud::PageId> {
+        (!self.native_only
+            && !self.render_picker
+            && !self.busy()
+            && !CHOOSE_COVER.load(Ordering::Relaxed)
+            && self.course_selection.is_none()
+            && !self.tabs.selected().view.menu_open()
+            && !self.order_menu.showing()
+            && !self.order_meta_menu.showing()
+            && !self.manage_fav_menu.showing()
+            && !self.multi_operation_menu.showing()
+            && !self.multi_select_menu.showing()
+            && !self.tags.showing()
+            && !self.rating.showing()
+            && !self.tabs.selected().view.transiting())
+        .then_some(crate::hud::PageId::Library)
+    }
+
     fn take_render_chart(&mut self) -> Option<String> {
         if !self.render_picker {
             return None;
@@ -782,7 +830,7 @@ impl Page for LibraryPage {
         match picked.local_path {
             Some(path) => Some(path),
             None => {
-                show_message("请先下载这首谱面").warn();
+                show_message(tl!("browser-get")).warn();
                 None
             }
         }
@@ -799,14 +847,20 @@ impl Page for LibraryPage {
 
     fn label(&self) -> Cow<'static, str> {
         if self.course_selection.is_some() {
-            "课题模式".into()
+            tl!("browser-course")
         } else {
             tl!("label")
         }
     }
 
     fn enter(&mut self, s: &mut SharedState) -> Result<()> {
-        if FAV_UPDATED.swap(false, Ordering::SeqCst) {
+        // A second library can open from a replaced song selector. Its parent
+        // may have already consumed NEED_UPDATE before this page is pushed.
+        let first_local = self.native_only && self.tabs.selected().ty == ChartListType::Local && self.tabs.selected().view.charts.is_none();
+        if first_local && self.tabs.selected().view.need_update() {
+            s.reload_local_charts();
+        }
+        if FAV_UPDATED.swap(false, Ordering::SeqCst) || first_local {
             self.sync_local(s);
         }
         Ok(())
@@ -824,7 +878,7 @@ impl Page for LibraryPage {
     }
 
     fn touch(&mut self, touch: &Touch, s: &mut SharedState) -> Result<bool> {
-        if !self.render_picker && self.course_btn.touch(touch, s.t) {
+        if !self.render_picker && visible("course") && self.course_btn.touch(touch, s.t) {
             if self.course_selection.is_some() {
                 self.exit_course();
             } else {
@@ -843,7 +897,7 @@ impl Page for LibraryPage {
         if !self.render_picker && self.course_selection.is_some() && self.course_start.touch(touch, s.t) {
             let selection = self.course_selection.as_ref().unwrap();
             if selection.len() != 3 {
-                show_message("请选择三首曲目后开始游玩").warn();
+                show_message(tl!("browser-choose")).warn();
                 return Ok(true);
             }
             let paths = selection
@@ -851,20 +905,14 @@ impl Page for LibraryPage {
                 .map(|r| {
                     r.find_local_path()?
                         .map(|p| p.into_owned())
-                        .ok_or_else(|| anyhow!("缺少课题谱面，请先下载或导入"))
+                        .ok_or_else(|| anyhow!("{}", tl!("browser-missing")))
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.course_next = Some(NextScene::Overlay(Box::new(crate::page::course::CourseScene::new(paths))));
             return Ok(true);
         }
         let t = s.t;
-        if self.sync_fav_task.is_some()
-            || self.export_task.is_some()
-            || self.multi_create_fav_task.is_some()
-            || self.manage_fav_pre_task.is_some()
-            || self.manage_fav_task.is_some()
-            || self.refresh_local_fav_task.is_some()
-        {
+        if self.busy() {
             return Ok(true);
         }
         let choose_cover = CHOOSE_COVER.load(Ordering::Relaxed);
@@ -900,7 +948,7 @@ impl Page for LibraryPage {
         if charts_view.transiting() {
             return Ok(true);
         }
-        let consumed = charts_view.touch(touch, t, s.rt)?;
+        let consumed = visible("list") && charts_view.touch(touch, t, s.rt)?;
         if self.course_selection.is_some() {
             self.course_selection = charts_view.multi_select.clone();
         }
@@ -910,18 +958,21 @@ impl Page for LibraryPage {
         if choose_cover {
             return Ok(true);
         }
-        if self.tabs.touch(touch, s.rt) {
+        if self.browser_touch(touch, s) {
+            return Ok(true);
+        }
+        if visible("tabs") && self.tabs.touch(touch, s.rt) {
             return Ok(true);
         }
         if !matches!(self.tabs.selected().ty, ChartListType::Local) {
-            if self.prev_page_btn.touch(touch, t) {
+            if visible("prev-page") && self.prev_page_btn.touch(touch, t) {
                 if self.current_page != 0 {
                     self.current_page -= 1;
                     self.load_online();
                 }
                 return Ok(true);
             }
-            if self.next_page_btn.touch(touch, t) {
+            if visible("next-page") && self.next_page_btn.touch(touch, t) {
                 if self.current_page + 1 < self.total_page() {
                     self.current_page += 1;
                     self.load_online();
@@ -933,11 +984,11 @@ impl Page for LibraryPage {
         match self.tabs.selected().ty {
             ChartListType::Local => {
                 if self.tabs.selected().view.multi_select.is_none() {
-                    if self.import_btn.touch(touch, t) {
+                    if visible("import") && self.import_btn.touch(touch, t) {
                         request_file("_import");
                         return Ok(true);
                     }
-                    if self.fav_btn.touch(touch, t) {
+                    if visible("fav") && self.fav_btn.touch(touch, t) {
                         self.next_page = Some(NextPage::Overlay(Box::new(FavoritesPage::new(
                             self.icons.clone(),
                             self.rank_icons.clone(),
@@ -947,30 +998,30 @@ impl Page for LibraryPage {
                         return Ok(true);
                     }
                 }
-                if !self.search_str.is_empty() && self.search_clr_btn.touch(touch) {
+                if visible("search") && !self.search_str.is_empty() && self.search_clr_btn.touch(touch) {
                     button_hit();
                     self.search_str.clear();
                     self.sync_local(s);
                     return Ok(true);
                 }
-                if !self.search_clr_btn.contains(touch.position) && self.search_btn.touch(touch, t) {
+                if visible("search") && !self.search_clr_btn.contains(touch.position) && self.search_btn.touch(touch, t) {
                     request_input("search", InputBox::new().default_text(&self.search_str));
                     return Ok(true);
                 }
             }
             ChartListType::Ranked | ChartListType::Special | ChartListType::Unstable => {
-                if !self.search_str.is_empty() && self.search_clr_btn.touch(touch) {
+                if visible("search") && !self.search_str.is_empty() && self.search_clr_btn.touch(touch) {
                     button_hit();
                     self.search_str.clear();
                     self.current_page = 0;
                     self.load_online();
                     return Ok(true);
                 }
-                if !self.search_clr_btn.contains(touch.position) && self.search_btn.touch(touch, t) {
+                if visible("search") && !self.search_clr_btn.contains(touch.position) && self.search_btn.touch(touch, t) {
                     request_input("search", InputBox::new().default_text(&self.search_str));
                     return Ok(true);
                 }
-                if self.filter_btn.touch(touch, t) {
+                if visible("fav") && self.filter_btn.touch(touch, t) {
                     if self.filter_show_tag {
                         self.tags.enter(t);
                     } else {
@@ -982,7 +1033,7 @@ impl Page for LibraryPage {
             ChartListType::Popular => {}
         }
         if self.course_selection.is_none() && self.tabs.selected_mut().view.multi_select.is_some() {
-            if self.multi_operation_btn.touch(touch, t) {
+            if visible("multi") && self.multi_operation_btn.touch(touch, t) {
                 let mut options = vec!["multi-export", "multi-create-fav", "multi-manage-fav"];
                 if self.tabs.selected_mut().view.allow_edit {
                     options.push("multi-delete");
@@ -993,16 +1044,16 @@ impl Page for LibraryPage {
                 self.need_show_multi_operation_menu = true;
                 return Ok(true);
             }
-            if self.multi_select_btn.touch(touch, t) {
+            if visible("multi") && self.multi_select_btn.touch(touch, t) {
                 self.need_show_multi_select_menu = true;
                 return Ok(true);
             }
-            if self.multi_select_cancel_btn.touch(touch, t) {
+            if visible("close") && self.multi_select_cancel_btn.touch(touch, t) {
                 self.tabs.selected_mut().view.multi_select = None;
                 return Ok(true);
             }
         }
-        if self.order_btn.touch(touch, t) {
+        if visible("order") && self.order_btn.touch(touch, t) {
             self.need_show_order_meta_menu = true;
             return Ok(true);
         }
@@ -1396,7 +1447,9 @@ impl Page for LibraryPage {
             self.load_online();
         }
         let descending = self.descending();
-        let expected_charts = self.current_fav_index.map_or(get_data().charts.len(), |index| get_data().collection_by_index(index).charts.len());
+        let expected_charts = self
+            .current_fav_index
+            .map_or(get_data().charts.len(), |index| get_data().collection_by_index(index).charts.len());
         let list = self.tabs.selected_mut();
         let view = &mut list.view;
         let can_reorder = list.ty == ChartListType::Local
@@ -1614,6 +1667,10 @@ impl Page for LibraryPage {
         self.check_fav_page(s);
 
         let t = s.t;
+        if self.browser.is_some() {
+            self.render_browser(ui, t);
+            return self.render_menus(ui, t);
+        }
         let rt = s.rt;
         let mut r = ui.content_rect();
         let chosen = self.tabs.selected().ty;
@@ -1629,12 +1686,17 @@ impl Page for LibraryPage {
             Rect::new(-0.94, ui.content_rect().bottom() - 0.085, 0.20, 0.085),
         );
         let course_start = Rect::new(course_rect.x, course_rect.y - 0.105, course_rect.w, course_rect.h);
-        let course_progress = self.course_selection.as_ref().map(|selection| format!("已选 {} / 3", selection.len()));
+        let course_progress = self.course_selection.as_ref().map(|selection| format!("{} / 3", selection.len()));
         let progress_pos = vec2(course_rect.center().x, course_rect.y - 0.145);
-        let sidebar_reservation = (!self.render_picker).then(|| {
+        let sidebar_reservation = (!self.render_picker && visible("course")).then(|| {
             let mut controls = course_rect;
             if let Some(progress) = &course_progress {
-                let label = ui.text(progress.as_str()).pos(progress_pos.x, progress_pos.y).anchor(0.5, 1.).size(0.32).measure();
+                let label = ui
+                    .text(progress.as_str())
+                    .pos(progress_pos.x, progress_pos.y)
+                    .anchor(0.5, 1.)
+                    .size(0.32)
+                    .measure();
                 let x = controls.x.min(label.x);
                 let y = course_start.y.min(label.y);
                 controls = Rect::new(x, y, controls.right().max(label.right()) - x, controls.bottom() - y);
@@ -1650,25 +1712,32 @@ impl Page for LibraryPage {
                 r.h -= 0.08;
             }
         } else {
-            crate::hud::register("library", SLOT_LIST, r);
+            r = crate::hud::register("library", SLOT_LIST, r);
         }
         s.render_fader(ui, |ui| {
-            self.tabs.render_with_sidebar_reservation(ui, rt, r, sidebar_reservation, |ui, list| {
-                list.view.render(ui, r.feather(-0.01), t);
-                Ok(())
-            })
+            self.tabs
+                .render_with_sidebar_reservation(ui, rt, r, sidebar_reservation, (visible("tabs"), visible("list")), |ui, list| {
+                    list.view.render(ui, r.feather(-0.01), t);
+                    Ok(())
+                })
         })?;
-        if !self.render_picker {
+        if !self.render_picker && visible("course") {
             s.render_fader(ui, |ui| {
-                self.course_btn
-                    .render_text(ui, course_rect, t, if course_progress.is_some() { "退出" } else { "课题模式" }, 0.36, false);
+                self.course_btn.render_text(
+                    ui,
+                    course_rect,
+                    t,
+                    if course_progress.is_some() {
+                        tl!("browser-leave")
+                    } else {
+                        tl!("browser-course")
+                    },
+                    0.36,
+                    false,
+                );
                 if let Some(progress) = course_progress {
-                    self.course_start.render_text(ui, course_start, t, "开始游玩", 0.36, false);
-                    ui.text(progress)
-                        .pos(progress_pos.x, progress_pos.y)
-                        .anchor(0.5, 1.)
-                        .size(0.32)
-                        .draw();
+                    self.course_start.render_text(ui, course_start, t, tl!("browser-start"), 0.36, false);
+                    ui.text(progress).pos(progress_pos.x, progress_pos.y).anchor(0.5, 1.).size(0.32).draw();
                 } else {
                     self.course_start.invalidate();
                 }
@@ -1683,10 +1752,9 @@ impl Page for LibraryPage {
             crate::hud::slot(ui, "library", SLOT_TOPBAR)
         } else {
             let r0 = Rect::new(r.right() - 0.09, -ui.top + 0.04, 0.09, 0.09);
-            crate::hud::register("library", SLOT_TOPBAR, r0);
-            r0
+            crate::hud::register("library", SLOT_TOPBAR, r0)
         };
-        if chosen != ChartListType::Popular {
+        if chosen != ChartListType::Popular && visible("topbar") {
             s.render_fader(ui, |ui| {
                 let multi_select = self.tabs.selected().view.multi_select.is_some();
                 let mut r = Rect::new(bar.right(), bar.y, bar.h, bar.h);
@@ -1695,19 +1763,12 @@ impl Page for LibraryPage {
                 // 多选模式操作按钮
                 let course_active = self.course_selection.is_some();
                 if let Some(selected) = self.tabs.selected_mut().view.multi_select.as_mut().filter(|_| !course_active) {
-                    self.multi_operation_btn.render_shadow(ui, r, t, |ui, path| {
-                        ui.fill_path(&path, WHITE);
-                        let cr = r.feather(-0.01);
-                        ui.fill_rect(cr, (*self.icons.r#mod, cr, ScaleType::Fit, BLACK));
-                    });
-                    if self.need_show_multi_operation_menu {
-                        self.need_show_multi_operation_menu = false;
-                        self.multi_operation_menu
-                            .set_auto_adjust(Some(ui.screen_rect().nonuniform_feather(-0.03, -0.05)));
-                        self.multi_operation_menu.set_bottom(true);
-                        self.multi_operation_menu.set_selected(usize::MAX);
-                        self.multi_operation_menu.set_auto_dismiss(false);
-                        self.multi_operation_menu.show(ui, t, Rect::new(r.x, r.bottom() + 0.02, 0.35, 0.4));
+                    if visible("multi") {
+                        self.multi_operation_btn.render_shadow(ui, r, t, |ui, path| {
+                            ui.fill_path(&path, WHITE);
+                            let cr = r.feather(-0.01);
+                            ui.fill_rect(cr, (*self.icons.r#mod, cr, ScaleType::Fit, BLACK));
+                        });
                     }
 
                     let text = tl!("multi-select-status", "count" => selected.len());
@@ -1715,127 +1776,101 @@ impl Page for LibraryPage {
                     let w = tw + 0.1;
                     // HUD 自定义：多选按钮（可单独拖动缩放）。
                     let sr = crate::hud::slot_or(ui, "library", "multi", crate::hud::Cap(true, true, true), Rect::new(r.x - w - 0.02, r.y, w, r.h));
-                    self.multi_select_btn.render_shadow(ui, sr, t, |ui, path| {
-                        ui.fill_path(&path, WHITE);
-                        let ir = Rect::new(sr.x + 0.04, sr.center().y, 0., 0.).feather(0.025);
-                        ui.fill_rect(ir, (*self.icons.select, ir, ScaleType::Fit, BLACK));
-                        ui.text(text)
-                            .pos((ir.right() + sr.right() - 0.01) / 2., sr.center().y)
-                            .size(0.5)
-                            .anchor(0.5, 0.5)
-                            .no_baseline()
-                            .color(BLACK)
-                            .draw();
-                    });
-                    if self.need_show_multi_select_menu {
-                        self.need_show_multi_select_menu = false;
-                        self.multi_select_menu
-                            .set_auto_adjust(Some(ui.screen_rect().nonuniform_feather(-0.03, -0.05)));
-                        self.multi_select_menu.set_bottom(true);
-                        self.multi_select_menu.set_selected(usize::MAX);
-                        self.multi_select_menu.show(ui, t, Rect::new(sr.x, sr.bottom() + 0.02, 0.3, 0.2));
+                    if visible("multi") {
+                        self.multi_select_btn.render_shadow(ui, sr, t, |ui, path| {
+                            ui.fill_path(&path, WHITE);
+                            let ir = Rect::new(sr.x + 0.04, sr.center().y, 0., 0.).feather(0.025);
+                            ui.fill_rect(ir, (*self.icons.select, ir, ScaleType::Fit, BLACK));
+                            ui.text(text)
+                                .pos((ir.right() + sr.right() - 0.01) / 2., sr.center().y)
+                                .size(0.5)
+                                .anchor(0.5, 0.5)
+                                .no_baseline()
+                                .color(BLACK)
+                                .draw();
+                        });
                     }
+                    self.show_multi_menus(ui, t, r, sr);
                     r.x = sr.x - r.w - 0.02;
 
                     // HUD 自定义：多选「关闭」按钮。
                     let dr = crate::hud::slot_or(ui, "library", "close", crate::hud::Cap(true, true, true), r);
-                    self.multi_select_cancel_btn.render_shadow(ui, dr, t, |ui, path| {
-                        ui.fill_path(&path, WHITE);
-                        let cr = dr.feather(-0.01);
-                        ui.fill_rect(cr, (*self.icons.close, cr, ScaleType::Fit, BLACK));
-                    });
+                    if visible("close") {
+                        self.multi_select_cancel_btn.render_shadow(ui, dr, t, |ui, path| {
+                            ui.fill_path(&path, WHITE);
+                            let cr = dr.feather(-0.01);
+                            ui.fill_rect(cr, (*self.icons.close, cr, ScaleType::Fit, BLACK));
+                        });
+                    }
                     r.x -= r.w + 0.02;
                 }
 
                 if chosen == ChartListType::Local && !multi_select {
                     // HUD 自定义：导入按钮。
                     let dr = crate::hud::slot_or(ui, "library", "import", crate::hud::Cap(true, true, true), r);
-                    self.import_btn.render_shadow(ui, dr, t, |ui, path| {
-                        ui.fill_path(&path, semi_black(0.4));
-                        let cr = dr.feather(-0.01);
-                        ui.fill_rect(cr, (*self.icons.plus, cr, ScaleType::Fit));
-                    });
+                    if visible("import") {
+                        self.import_btn.render_shadow(ui, dr, t, |ui, path| {
+                            ui.fill_path(&path, semi_black(0.4));
+                            let cr = dr.feather(-0.01);
+                            ui.fill_rect(cr, (*self.icons.plus, cr, ScaleType::Fit));
+                        });
+                    }
                     r.x -= r.w + 0.02;
                 }
 
                 // HUD 自定义：收藏夹 / 筛选按钮（可在编辑模式里单独拖动缩放）。
                 let fr = crate::hud::slot_or(ui, "library", "fav", crate::hud::Cap(true, true, true), r);
                 if chosen != ChartListType::Local {
-                    self.filter_btn.render_shadow(ui, fr, t, |ui, path| {
-                        ui.fill_path(&path, semi_black(0.4));
-                        let cr = fr.feather(-0.01);
-                        ui.fill_rect(cr, (*self.icons.filter, cr, ScaleType::Fit));
-                    });
+                    if visible("fav") {
+                        self.filter_btn.render_shadow(ui, fr, t, |ui, path| {
+                            ui.fill_path(&path, semi_black(0.4));
+                            let cr = fr.feather(-0.01);
+                            ui.fill_rect(cr, (*self.icons.filter, cr, ScaleType::Fit));
+                        });
+                    }
                     r.x -= r.w + 0.02;
                 } else if !multi_select {
                     let active = self.current_fav_index.is_some();
-                    self.fav_btn.render_shadow(ui, fr, t, |ui, path| {
-                        ui.fill_path(&path, if active { WHITE } else { semi_black(0.4) });
-                        let cr = fr.feather(-0.01);
-                        if active {
-                            ui.fill_rect(cr, (*self.icons.star, cr, ScaleType::Fit, Color::from_rgba(255, 193, 7, 255)));
-                        } else {
-                            ui.fill_rect(cr, (*self.icons.star_outline, cr, ScaleType::Fit));
-                        }
-                    });
+                    if visible("fav") {
+                        self.fav_btn.render_shadow(ui, fr, t, |ui, path| {
+                            ui.fill_path(&path, if active { WHITE } else { semi_black(0.4) });
+                            let cr = fr.feather(-0.01);
+                            if active {
+                                ui.fill_rect(cr, (*self.icons.star, cr, ScaleType::Fit, Color::from_rgba(255, 193, 7, 255)));
+                            } else {
+                                ui.fill_rect(cr, (*self.icons.star_outline, cr, ScaleType::Fit));
+                            }
+                        });
+                    }
                     r.x -= r.w + 0.02;
                 }
 
                 // HUD 自定义：排序按钮。
                 let or = crate::hud::slot_or(ui, "library", "order", crate::hud::Cap(true, true, true), r);
-                self.order_btn.render_shadow(ui, or, t, |ui, path| {
-                    ui.fill_path(&path, semi_black(0.4));
-                    let cr = or.feather(-0.01);
-                    ui.fill_rect(cr, (*self.icons.order, cr, ScaleType::Fit));
-                });
-                if self.need_show_order_meta_menu {
-                    self.need_show_order_meta_menu = false;
-                    self.order_meta_menu
-                        .set_auto_adjust(Some(ui.screen_rect().nonuniform_feather(-0.03, -0.05)));
-                    if self.tabs.selected().ty == ChartListType::Local {
-                        self.order_menu_options = vec![
-                            ChartOrder::Default,
-                            ChartOrder::Name,
-                            ChartOrder::Composer,
-                            ChartOrder::Charter,
-                            ChartOrder::Difficulty,
-                            ChartOrder::Score,
-                            ChartOrder::Accuracy,
-                            ChartOrder::Unplayed,
-                        ];
-                    } else {
-                        self.order_menu_options = vec![
-                            ChartOrder::Default,
-                            ChartOrder::Rating,
-                            ChartOrder::Name,
-                            ChartOrder::Composer,
-                            ChartOrder::Charter,
-                            ChartOrder::Difficulty,
-                            ChartOrder::Score,
-                            ChartOrder::Accuracy,
-                            ChartOrder::Unplayed,
-                        ];
-                    }
-                    self.order_meta_menu.set_bottom(true);
-                    self.order_meta_menu.set_auto_dismiss(false);
-                    self.update_order_meta_menu_options();
-                    self.order_meta_menu.set_selected(usize::MAX);
-                    self.order_meta_menu.show(ui, t, Rect::new(or.x, or.bottom() + 0.02, 0.4, 0.3));
+                if visible("order") {
+                    self.order_btn.render_shadow(ui, or, t, |ui, path| {
+                        ui.fill_path(&path, semi_black(0.4));
+                        let cr = or.feather(-0.01);
+                        ui.fill_rect(cr, (*self.icons.order, cr, ScaleType::Fit));
+                    });
                 }
+                self.show_order_options(ui, t, or);
 
                 r = super::search_bar::rect(r.x - 0.02, r.y, r.h, self.search_str.is_empty());
                 // Keep the library's existing HUD position while sharing its exact appearance with settings.
                 let sr = crate::hud::slot_or(ui, "library", "search", crate::hud::Cap(true, true, true), r);
-                super::search_bar::render(
-                    ui,
-                    &mut self.search_btn,
-                    &mut self.search_clr_btn,
-                    sr,
-                    t,
-                    &self.search_str,
-                    &self.icons.search,
-                    &self.icons.close,
-                );
+                if visible("search") {
+                    super::search_bar::render(
+                        ui,
+                        &mut self.search_btn,
+                        &mut self.search_clr_btn,
+                        sr,
+                        t,
+                        &self.search_str,
+                        &self.icons.search,
+                        &self.icons.close,
+                    );
+                }
             });
         }
         if chosen != ChartListType::Local {
@@ -1845,60 +1880,31 @@ impl Page for LibraryPage {
                 let cx = r.center().x;
                 let py = r.bottom() + 0.034;
                 let pager = crate::hud::slot_or(ui, "library", "pager", crate::hud::Cap(true, false, false), Rect::new(cx - 0.25, py, 0.5, 0.06));
-                ui.text(tl!("page", "current" => self.current_page + 1, "total" => total_page))
-                    .pos(pager.center().x, pager.y)
-                    .anchor(0.5, 0.)
-                    .no_baseline()
-                    .size(0.5)
-                    .draw();
+                if visible("pager") {
+                    ui.text(tl!("page", "current" => self.current_page + 1, "total" => total_page))
+                        .pos(pager.center().x, pager.y)
+                        .anchor(0.5, 0.)
+                        .no_baseline()
+                        .size(0.5)
+                        .draw();
+                }
                 let dist = 0.3;
                 let ft = 0.024;
                 let prev_page = tl!("prev-page");
                 let pr = ui.text(prev_page.deref()).pos(cx - dist, py).anchor(0.5, 0.).size(0.5).measure();
                 let pr = crate::hud::slot_or(ui, "library", "prev-page", crate::hud::Cap(true, false, false), pr.feather(ft));
-                self.prev_page_btn.render_text(ui, pr, t, prev_page, 0.5, false);
+                if visible("prev-page") {
+                    self.prev_page_btn.render_text(ui, pr, t, prev_page, 0.5, false);
+                }
                 let next_page = tl!("next-page");
                 let nr = ui.text(next_page.deref()).pos(cx + dist, py).anchor(0.5, 0.).size(0.5).measure();
                 let nr = crate::hud::slot_or(ui, "library", "next-page", crate::hud::Cap(true, false, false), nr.feather(ft));
-                self.next_page_btn.render_text(ui, nr, t, next_page, 0.5, false);
+                if visible("next-page") {
+                    self.next_page_btn.render_text(ui, nr, t, next_page, 0.5, false);
+                }
             });
         }
-        self.order_menu.render(ui, t, 1.);
-        self.order_meta_menu.render(ui, t, 1.);
-        if self.need_show_order_menu {
-            self.need_show_order_menu = false;
-            self.order_menu.set_bottom(true);
-            self.order_menu.set_selected(
-                self.order_menu_options
-                    .iter()
-                    .position(|&it| it == self.current_order)
-                    .unwrap_or(usize::MAX),
-            );
-            self.order_menu
-                .set_options(self.order_menu_options.iter().map(|&it| self.order_label(it).into_owned()).collect());
-
-            let mut r = self.order_meta_menu.rect();
-            r.w = 0.3;
-            r.x -= r.w + 0.02;
-            r.h = (self.order_menu_options.len() as f32 * 0.09).min(0.72);
-            self.order_menu.set_auto_adjust(Some(ui.screen_rect().feather(-0.03)));
-            self.order_menu.show(ui, t, r);
-        }
-        self.multi_select_menu.render(ui, t, 1.);
-        self.multi_operation_menu.render(ui, t, 1.);
-        if self.need_show_manage_fav_menu {
-            self.need_show_manage_fav_menu = false;
-            self.manage_fav_menu.set_selected(usize::MAX);
-            let mut r = self.multi_operation_menu.rect();
-            r.w = 0.3;
-            r.x -= r.w + 0.02;
-            r.h = 0.4;
-            self.manage_fav_menu.show(ui, t, r);
-        }
-        self.manage_fav_menu.render(ui, t, 1.);
-        self.tags.render(ui, t);
-        self.rating.render(ui, t);
-        Ok(())
+        self.render_menus(ui, t)
     }
 
     fn render_top(&mut self, ui: &mut Ui, s: &mut SharedState) -> Result<()> {

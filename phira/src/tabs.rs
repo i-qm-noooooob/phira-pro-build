@@ -71,6 +71,14 @@ impl<T> Tabs<T> {
         self.items.iter_mut().map(|item| &mut item.value)
     }
 
+    /// Preserve the same touch, selection and change notifications for custom tab layouts.
+    pub(crate) fn strip(&mut self, ui: &mut Ui, mut draw: impl FnMut(&mut Ui, usize, &str, bool) -> Rect) {
+        for (i, item) in self.items.iter_mut().enumerate() {
+            let hit = draw(ui, i, &(item.title)(), self.selected == i);
+            item.btn.set(ui, hit);
+        }
+    }
+
     pub fn changed(&mut self) -> bool {
         let changed = self.changed;
         self.changed = false;
@@ -117,9 +125,9 @@ impl<T> Tabs<T> {
     }
 
     fn fit_rows(mut row: Rect, count: f32, default_top: f32, reserved: Option<Rect>) -> Rect {
-        if let Some(space) = reserved.filter(|space| {
-            row.x < space.right() && row.right() > space.x && row.y < space.bottom() && row.y + row.h * count > space.y
-        }) {
+        if let Some(space) =
+            reserved.filter(|space| row.x < space.right() && row.right() > space.x && row.y < space.bottom() && row.y + row.h * count > space.y)
+        {
             let earliest_top = row.y.min(default_top);
             row.y = row.y.min((space.y - Self::MIN_ROW_HEIGHT * count).max(earliest_top));
             row.h = row.h.min((space.y - row.y).max(0.) / count);
@@ -150,7 +158,7 @@ impl<T> Tabs<T> {
     }
 
     pub fn render(&mut self, ui: &mut Ui, t: f32, cr: Rect, f: impl FnMut(&mut Ui, &mut T) -> Result<()>) -> Result<()> {
-        self.render_with_sidebar_reservation(ui, t, cr, None, f)
+        self.render_with_sidebar_reservation(ui, t, cr, None, (true, true), f)
     }
 
     pub fn render_with_sidebar_reservation(
@@ -159,6 +167,7 @@ impl<T> Tabs<T> {
         t: f32,
         cr: Rect,
         reserved: Option<Rect>,
+        (show_tabs, show_content): (bool, bool),
         mut f: impl FnMut(&mut Ui, &mut T) -> Result<()>,
     ) -> Result<()> {
         // 编辑模式下可以直接在这里换 tab，以便编辑其它分页里的元素。
@@ -189,8 +198,10 @@ impl<T> Tabs<T> {
             crate::hud::register(key, tab_slot, highlight);
         }
 
-        self.render_plain(ui, row, WHITE, true);
-        if highlight.h > 0. {
+        if show_tabs {
+            self.render_plain(ui, row, WHITE, true);
+        }
+        if show_tabs && highlight.h > 0. {
             let r = highlight.nonuniform_feather(0.007, -0.012_f32.min(highlight.h * 0.2));
             rounded_rect_shadow(
                 ui,
@@ -205,6 +216,9 @@ impl<T> Tabs<T> {
             ui.scissor(r, |ui| self.render_plain(ui, row, BLACK, false));
         }
 
+        if !show_content {
+            return Ok(());
+        }
         ui.fill_path(&cr.rounded(0.005), semi_black(0.4));
         ui.scissor::<Result<()>>(cr, |ui| {
             let p = if get_data().prefer_reduced_motion {

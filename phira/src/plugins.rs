@@ -18,6 +18,7 @@ use std::{
 };
 mod selected;
 pub mod replay_analysis;
+pub(crate) mod ui;
 pub use selected::{begin_chart_selected, run_selected, publish_selected, SelectedOutput, SelectedSource};
 static RUNTIME_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SELECTED_REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -32,8 +33,8 @@ pub const DEFAULT_OPERATION_LIMIT: u64 = 20_000_000;
 static OPERATION_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_OPERATION_LIMIT);
 /// Public interface name; the numeric manifest field is its compatibility version.
 pub const API_NAME: &str = "Phira Pro Plugin API";
-pub const API_VERSION: u32 = 5;
-pub const API_LABEL: &str = "Phira Pro Plugin API v5";
+pub const API_VERSION: u32 = 7;
+pub const API_LABEL: &str = "Phira Pro Plugin API v7";
 pub const PPSR_PLUGIN_ID: &str = "phira-pro.ppsr";
 
 #[derive(Default)]
@@ -94,9 +95,12 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Optional standalone panel opened by the user in the plugin manager.
+    #[serde(default, rename = "uiPage", skip_serializing_if = "Option::is_none")]
+    pub ui_page: Option<String>,
     #[serde(default = "empty_object")]
     pub settings: Value,
-    /// Package-fixed data exposed only to API v2 chart callbacks.
+    /// Package-fixed data. UI callbacks receive only the small `ui` section.
     #[serde(default = "empty_object")]
     pub assets: Value,
     /// Root-level JSON files loaded into `assets` when importing a package.
@@ -122,6 +126,7 @@ struct Runtime {
     report: Value,
     error: Option<String>,
     frame_tick: i64,
+    ui: Option<Box<ui::Session>>,
 }
 thread_local! { static RUNTIME: RefCell<Vec<Runtime>> = const { RefCell::new(Vec::new()) }; }
 
@@ -162,7 +167,7 @@ fn parse_operation_limit(input: &str) -> Option<u64> {
     input.parse::<u64>().ok().filter(|limit| *limit > 0 && *limit <= i64::MAX as u64)
 }
 fn callback_operation_limit(name: &str, configured: u64) -> u64 {
-    if name == "on_frame" {
+    if matches!(name, "on_frame" | "on_ui") {
         25_000
     } else {
         configured
@@ -213,7 +218,7 @@ fn read_index_at(path: &Path) -> Result<Vec<Installed>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    anyhow::ensure!(std::fs::metadata(&path)?.len() <= MAX_INDEX_SIZE as u64, "插件索引过大");
+    anyhow::ensure!(std::fs::metadata(&path)?.len() <= MAX_INDEX_SIZE as u64, "Plugin index too large");
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 fn write_index(plugins: &[Installed]) -> Result<()> {
@@ -222,20 +227,26 @@ fn write_index(plugins: &[Installed]) -> Result<()> {
 fn write_index_at(path: &Path, plugins: &[Installed]) -> Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     let bytes = serde_json::to_vec_pretty(plugins)?;
-    anyhow::ensure!(bytes.len() <= MAX_INDEX_SIZE, "插件库超过 24MiB，请先删除不需要的插件");
+    anyhow::ensure!(bytes.len() <= MAX_INDEX_SIZE, "Plugin library exceeds 24 MiB; delete plugins you don't need first");
     crate::transfer::write_atomic(&path, &bytes)
 }
-fn verify(m: &Manifest, script: &str) -> Result<()> {
-    anyhow::ensure!((1..=API_VERSION).contains(&m.api), "不支持 {} v{}；当前支持 {}（并兼容 v1/v2/v3）", API_NAME, m.api, API_LABEL);
-    anyhow::ensure!(!m.id.is_empty() && m.id.len() <= 80 && m.id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)), "插件 ID 无效");
-    anyhow::ensure!(!m.name.trim().is_empty() && m.name.len() <= 160 && m.version.len() <= 80 && m.description.len() <= 2048, "插件名称或描述无效");
-    anyhow::ensure!(m.settings.is_object() && serde_json::to_vec(&m.settings)?.len() <= 16 << 10, "插件 settings 必须是小于 16KiB 的 JSON 对象");
-    anyhow::ensure!(m.assets.is_object() && serde_json::to_vec(&m.assets)?.len() <= MAX_ASSETS_SIZE, "插件 assets 必须是小于 8MiB 的 JSON 对象");
-    anyhow::ensure!(m.api >= 2 || m.asset_files.is_empty(), "只有 API v2 插件可以声明 assetFiles");
+struct Verified {
+    engine: Engine,
+    ast: AST,
+    images: ui::Images,
+}
+
+fn verify(m: &Manifest, script: &str) -> Result<Verified> {
+    anyhow::ensure!((1..=API_VERSION).contains(&m.api), "Unsupported {} v{}; this build supports {} (v1–v6 compatible)", API_NAME, m.api, API_LABEL);
+    anyhow::ensure!(!m.id.is_empty() && m.id.len() <= 80 && m.id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)), "Invalid plugin ID");
+    anyhow::ensure!(!m.name.trim().is_empty() && m.name.len() <= 160 && m.version.len() <= 80 && m.description.len() <= 2048, "Invalid plugin name or description");
+    anyhow::ensure!(m.settings.is_object() && serde_json::to_vec(&m.settings)?.len() <= 16 << 10, "Plugin settings must be a JSON object under 16 KiB");
+    anyhow::ensure!(m.assets.is_object() && serde_json::to_vec(&m.assets)?.len() <= MAX_ASSETS_SIZE, "Plugin assets must be a JSON object under 8 MiB");
+    anyhow::ensure!(m.api >= 2 || m.asset_files.is_empty(), "Only API v2 plugins can declare assetFiles");
     for (key, name) in &m.asset_files {
         anyhow::ensure!(
             !key.is_empty() && key.len() <= 80 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-            "插件 assetFiles 键无效"
+            "Invalid plugin assetFiles key"
         );
         anyhow::ensure!(
             !name.is_empty()
@@ -243,17 +254,42 @@ fn verify(m: &Manifest, script: &str) -> Result<()> {
                 && name.ends_with(".json")
                 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 && name != ".json",
-            "插件资源文件名无效：{name}"
+            "Invalid plugin asset file name: {name}"
         );
     }
     anyhow::ensure!(m.api >= 4 || !m.permissions.iter().any(|p| p == "hold.render"), "hold.render requires API v4");
-    for p in &m.permissions {
-        anyhow::ensure!(["chart.read", "result.read", "overlay.draw", "replay.read", "report.render", "hold.render"].contains(&p.as_str()), "不支持的权限：{p}");
-        anyhow::ensure!(m.api >= 3 || !["replay.read", "report.render"].contains(&p.as_str()), "回放分析权限需要 API v3");
+    if let Some(title) = &m.ui_page {
+        anyhow::ensure!(m.permissions.iter().any(|p| p == "ui.render"), "uiPage requires ui.render");
+        anyhow::ensure!(!title.trim().is_empty() && title.chars().count() <= 20 && !title.chars().any(char::is_control), "Invalid uiPage title");
     }
-    anyhow::ensure!(script.len() as u64 <= MAX_PACKAGE, "插件脚本过大");
-    engine().compile(script).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    Ok(())
+    for p in &m.permissions {
+        match p.as_str() {
+            "chart.read" | "result.read" | "overlay.draw" | "hold.render" => {}
+            "replay.read" | "report.render" => anyhow::ensure!(m.api >= 3, "Replay analysis permissions need API v3"),
+            "ui.render" | "ui.layout" | "ui.interact" | "ui.game" => {
+                anyhow::ensure!(m.api >= 6, "UI permissions require API v6");
+                anyhow::ensure!(m.permissions.iter().any(|v| v == "ui.render"), "{p} must also declare ui.render");
+            }
+            "ui.override" | "library.read" | "navigation" | "ui.animation" => {
+                anyhow::ensure!(m.api >= 7, "{p} requires API v7");
+                anyhow::ensure!(m.permissions.iter().any(|v| v == "ui.render"), "{p} must also declare ui.render");
+                if p == "navigation" {
+                    anyhow::ensure!(m.permissions.iter().any(|v| v == "ui.interact"), "navigation requires ui.interact");
+                }
+            }
+            _ => anyhow::bail!("Unsupported permission: {p}"),
+        }
+    }
+    anyhow::ensure!(script.len() as u64 <= MAX_PACKAGE, "Plugin script too large");
+    let engine = engine();
+    let ast = engine.compile(script).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let images = if m.permissions.iter().any(|p| p == "ui.render") {
+        anyhow::ensure!(ast.iter_functions().any(|f| f.name == "on_ui" && f.params.len() == 2), "Implement on_ui(ctx, settings)");
+        ui::Images::decode(&m.assets)?
+    } else {
+        ui::Images::default()
+    };
+    Ok(Verified { engine, ast, images })
 }
 pub fn import(path: &Path) -> Result<()> {
     install_package(path, &index_path()?)?;
@@ -261,21 +297,21 @@ pub fn import(path: &Path) -> Result<()> {
     Ok(())
 }
 fn install_package(path: &Path, index: &Path) -> Result<()> {
-    anyhow::ensure!(std::fs::metadata(path)?.len() <= MAX_PACKAGE, "插件包超过 2MiB");
+    anyhow::ensure!(std::fs::metadata(path)?.len() <= MAX_PACKAGE, "Plugin package exceeds 2 MiB");
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    anyhow::ensure!(zip.len() >= 2, "插件包缺少必需文件");
+    anyhow::ensure!(zip.len() >= 2, "Plugin package is missing required files");
     let expanded_size = (0..zip.len()).try_fold(0_u64, |total, index| {
         let file = zip.by_index(index)?;
-        total.checked_add(file.size()).context("插件内容大小溢出")
+        total.checked_add(file.size()).context("Plugin content size overflow")
     })?;
-    anyhow::ensure!(expanded_size <= MAX_EXPANDED_PACKAGE, "插件解压后总大小超过 10MiB");
+    anyhow::ensure!(expanded_size <= MAX_EXPANDED_PACKAGE, "Plugin exceeds 10 MiB when unzipped");
     fn entry(zip: &mut zip::ZipArchive<std::fs::File>, name: &str, limit: u64) -> Result<String> {
-        let file = zip.by_name(name).with_context(|| format!("缺少 {name}"))?;
-        anyhow::ensure!(!file.is_dir(), "插件条目必须是文件：{name}");
-        anyhow::ensure!(file.size() <= limit, "插件内容过大");
+        let file = zip.by_name(name).with_context(|| format!("Missing {name}"))?;
+        anyhow::ensure!(!file.is_dir(), "Plugin entry must be a file: {name}");
+        anyhow::ensure!(file.size() <= limit, "Plugin content too large");
         let mut text = String::new();
         file.take(limit + 1).read_to_string(&mut text)?;
-        anyhow::ensure!(text.len() as u64 <= limit, "插件内容过大");
+        anyhow::ensure!(text.len() as u64 <= limit, "Plugin content too large");
         Ok(text)
     }
     let mut manifest: Manifest = serde_json::from_str(&entry(&mut zip, "manifest.json", MAX_PACKAGE)?)?;
@@ -283,28 +319,28 @@ fn install_package(path: &Path, index: &Path) -> Result<()> {
         .chain(std::iter::once("main.rhai".to_owned()))
         .chain(manifest.asset_files.values().cloned())
         .collect::<BTreeSet<_>>();
-    anyhow::ensure!(expected.len() == 2 + manifest.asset_files.len(), "插件资源文件名重复");
+    anyhow::ensure!(expected.len() == 2 + manifest.asset_files.len(), "Duplicate plugin asset file name");
     anyhow::ensure!(
         manifest.assets.is_object() && manifest.asset_files.keys().all(|key| manifest.assets.get(key).is_none()),
-        "assetFiles 键与内嵌 assets 重复"
+        "assetFiles key duplicates an embedded asset"
     );
     let mut actual = BTreeSet::new();
     for index in 0..zip.len() {
         let file = zip.by_index(index)?;
-        anyhow::ensure!(!file.is_dir(), "插件包不允许目录条目");
-        anyhow::ensure!(actual.insert(file.name().to_owned()), "插件包包含重复条目");
+        anyhow::ensure!(!file.is_dir(), "Plugin package must not contain directory entries");
+        anyhow::ensure!(actual.insert(file.name().to_owned()), "Plugin package contains duplicate entries");
     }
-    anyhow::ensure!(actual == expected, "插件包只允许 manifest.json、main.rhai 和 Manifest 声明的 JSON 资源文件");
+    anyhow::ensure!(actual == expected, "Plugin package may only contain manifest.json, main.rhai, and the JSON asset files declared in the manifest");
     let script = entry(&mut zip, "main.rhai", MAX_PACKAGE)?;
     for (key, name) in &manifest.asset_files {
-        let asset: Value = serde_json::from_str(&entry(&mut zip, name, MAX_ASSET_SIZE)?).with_context(|| format!("插件资源不是有效 JSON：{name}"))?;
+        let asset: Value = serde_json::from_str(&entry(&mut zip, name, MAX_ASSET_SIZE)?).with_context(|| format!("Plugin asset is not valid JSON: {name}"))?;
         manifest.assets.as_object_mut().unwrap().insert(key.clone(), asset);
     }
-    anyhow::ensure!(serde_json::to_vec(&manifest.assets)?.len() <= MAX_ASSETS_SIZE, "插件 assets 超过 8MiB");
+    anyhow::ensure!(serde_json::to_vec(&manifest.assets)?.len() <= MAX_ASSETS_SIZE, "Plugin assets exceed 8 MiB");
     verify(&manifest, &script)?;
     let mut list = read_index_at(index)?;
-    anyhow::ensure!(list.len() < 64, "最多安装 64 个插件");
-    anyhow::ensure!(!list.iter().any(|p| p.manifest.id == manifest.id), "此 ID 已安装，请先删除旧插件");
+    anyhow::ensure!(list.len() < 64, "At most 64 plugins can be installed");
+    anyhow::ensure!(!list.iter().any(|p| p.manifest.id == manifest.id), "This ID is already installed; delete the old plugin first");
     list.push(Installed {
         settings: manifest.settings.clone(),
         manifest,
@@ -321,12 +357,12 @@ pub fn change(id: &str, enabled: Option<bool>, settings: Option<Value>, remove: 
     if remove {
         list.retain(|p| p.manifest.id != id);
     } else {
-        let p = list.iter_mut().find(|p| p.manifest.id == id).context("插件已不存在")?;
+        let p = list.iter_mut().find(|p| p.manifest.id == id).context("The plugin no longer exists")?;
         if let Some(v) = enabled {
             p.enabled = v;
         }
         if let Some(v) = settings {
-            anyhow::ensure!(v.is_object() && serde_json::to_vec(&v)?.len() <= 16 << 10, "设置必须是小于 16KiB 的 JSON 对象");
+            anyhow::ensure!(v.is_object() && serde_json::to_vec(&v)?.len() <= 16 << 10, "Settings must be a JSON object under 16 KiB");
             p.settings = v;
         }
     }
@@ -358,6 +394,24 @@ fn hold_layout(value: &Value, api: u32) -> Option<prpr::extensions::HoldBodyLayo
     }
 }
 
+impl Runtime {
+    fn load(p: Installed) -> Result<Self> {
+        let Verified { mut engine, ast, images } = verify(&p.manifest, &p.script)?;
+        if p.manifest.permissions.iter().any(|v| v == "library.read") {
+            ui::library::register(&mut engine);
+        }
+        Ok(Self {
+            ui: ui::Session::new(&p, images),
+            plugin: Arc::new(p),
+            engine,
+            ast,
+            report: Value::Null,
+            error: None,
+            frame_tick: -1,
+        })
+    }
+}
+
 pub fn reload() {
     RUNTIME_EPOCH.fetch_add(1, Ordering::Relaxed);
     prpr::extensions::set_hold_body_layout(prpr::extensions::HoldBodyLayout::ResourcePack);
@@ -365,22 +419,16 @@ pub fn reload() {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(?e, "cannot read plugin index");
+            RUNTIME.with(|v| v.borrow_mut().clear());
             return;
         }
     };
     let mut active = vec![];
     for p in list.into_iter().filter(|p| p.enabled) {
-        let engine = engine();
-        match verify(&p.manifest, &p.script).and_then(|_| engine.compile(&p.script).map_err(|e| anyhow::anyhow!(e.to_string()))) {
-            Ok(ast) => active.push(Runtime {
-                plugin: Arc::new(p),
-                engine,
-                ast,
-                report: Value::Null,
-                error: None,
-                frame_tick: -1,
-            }),
-            Err(e) => tracing::warn!(?e, id = p.manifest.id, "plugin invalid"),
+        let id = p.manifest.id.clone();
+        match Runtime::load(p) {
+            Ok(runtime) => active.push(runtime),
+            Err(e) => tracing::warn!(?e, id, "plugin invalid"),
         }
     }
     // Resolve the policy once when plugins change. No script runs per note or frame.
@@ -415,7 +463,14 @@ fn invoke(r: &mut Runtime, name: &str, payload: &Value, permission: &str) -> Opt
     if !r.ast.iter_functions().any(|f| f.name == name && f.params.len() == 2) {
         return None;
     }
-    r.engine.set_max_operations(callback_operation_limit(name, operation_limit()));
+    // Do not give a high-frequency UI callback the chart parser's memory budget.
+    // Engines are reused, so switch back when a chart/result hook runs next.
+    let (strings, items) = if name == "on_ui" { (128 << 10, 65_536) } else { (8 << 20, 1_000_000) };
+    r.engine
+        .set_max_operations(callback_operation_limit(name, operation_limit()))
+        .set_max_string_size(strings)
+        .set_max_array_size(items)
+        .set_max_map_size(items);
     let call = (|| -> Result<Value> {
         let mut payload = payload.clone();
         if name == "on_chart" || name == "on_chart_selected" || name == "on_replay_analysis" {
@@ -433,8 +488,11 @@ fn invoke(r: &mut Runtime, name: &str, payload: &Value, permission: &str) -> Opt
             .engine
             .call_fn::<Dynamic>(&mut Scope::new(), &r.ast, name, (ctx, settings))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if name == "on_ui" {
+            ui::check_output(&output, 0)?;
+        }
         let v: Value = rhai::serde::from_dynamic(&output)?;
-        anyhow::ensure!(serde_json::to_vec(&v)?.len() <= 32 << 10, "插件返回内容过大");
+        anyhow::ensure!(serde_json::to_vec(&v)?.len() <= 32 << 10, "Plugin returned too much data");
         Ok(v)
     })();
     match call {
@@ -449,7 +507,11 @@ fn invoke(r: &mut Runtime, name: &str, payload: &Value, permission: &str) -> Opt
 fn chart_loaded(chart: &prpr::core::Chart, info: &prpr::info::ChartInfo, config: &prpr::config::Config, raw: &[u8]) {
     RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
-        if runtime.is_empty() { return; }
+        if !runtime.iter().any(|r| r.error.is_none()
+            && r.plugin.manifest.permissions.iter().any(|p| p == "chart.read")
+            && r.ast.iter_functions().any(|f| f.name == "on_chart" && f.params.len() == 2)) {
+            return;
+        }
         let mut notes = vec![];
         let mut count = 0usize;
         for (line, l) in chart.lines.iter().enumerate() { for (index, n) in l.notes.iter().enumerate().filter(|(_, n)| !n.fake) {
@@ -545,9 +607,9 @@ fn selected_chart_error() -> Option<(String, String)> {
             }
             let error = r.error.as_ref()?;
             let message = if error.contains("Too many operations") {
-                "插件计算超出操作预算，已暂停。可在插件管理中提高操作数上限，然后刷新或重新启用插件。"
+                "The plugin exceeded its operation budget and was paused. Raise the operation limit in plugin management, then refresh or re-enable it."
             } else {
-                "插件分析失败，已暂停。请在插件管理中查看详情并刷新或重新启用插件。"
+                "Plugin analysis failed and was paused. Check the details in plugin management, then refresh or re-enable it."
             };
             Some((r.plugin.manifest.name.clone(), message.to_owned()))
         })
@@ -641,9 +703,9 @@ fn render_plugin_difficulty_panel_inner(
         .size(size)
         .draw();
     let toggle_rect = Rect::new(rect.right() - 0.16, rect.y + 0.023, 0.14, 0.06);
-    toggle.render_text(ui, toggle_rect, t, if collapsed { "展开" } else { "收起" }, 0.25, false);
+    toggle.render_text(ui, toggle_rect, t, if collapsed { "Expand" } else { "Collapse" }, 0.25, false);
     if !collapsed {
-        ui.text("细分难度")
+        ui.text("Detailed difficulty")
             .pos(rect.x + 0.025, rect.y + 0.167)
             .size(0.29)
             .color(macroquad::prelude::Color::new(1., 1., 1., 0.72))
@@ -671,7 +733,7 @@ pub fn reports() -> BTreeMap<String, String> {
         runtime
             .borrow()
             .iter()
-            .map(|r| (r.plugin.manifest.id.clone(), r.error.as_ref().map(|s| format!("已暂停：{s}")).unwrap_or_else(|| r.report.to_string())))
+            .map(|r| (r.plugin.manifest.id.clone(), r.error.as_ref().map(|s| format!("Paused: {s}")).unwrap_or_else(|| r.report.to_string())))
             .collect()
     })
 }
@@ -713,7 +775,7 @@ pub fn render(ui: &mut prpr::ui::Ui, time: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -742,6 +804,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let value = invoke(&mut runtime, "on_hold_render", &json!({"api": 5}), "hold.render").unwrap();
         assert_eq!(hold_layout(&value, 5), Some(HoldBodyLayout::Percy { tail_offset: 0.5 }));
@@ -769,6 +832,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         assert!(invoke(&mut runtime, "on_hold_render", &json!({"api": 4}), "chart.read").is_none());
         assert_eq!(invoke(&mut runtime, "on_hold_render", &json!({"api": 4}), "hold.render").unwrap()["layout"], "tile_from_tail");
@@ -776,7 +840,12 @@ mod tests {
 
     // Build the archive from tracked examples, so a clean checkout can run tests
     // without separately downloaded/generated plugin ZIPs.
-    fn write_example_package(package: &std::path::Path, example: &str, files: &[&str]) {
+    pub(crate) fn write_studio_packages(dir: &std::path::Path) {
+        let generator = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/ui-editor/test.mjs");
+        assert!(std::process::Command::new("node").arg(generator).arg(dir).status().unwrap().success());
+    }
+
+    pub(crate) fn write_example_package(package: &std::path::Path, example: &str, files: &[&str]) {
         use std::io::Write;
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../docs/plugins/examples")
@@ -835,6 +904,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(&mut runtime, "on_chart_selected", &json!({}), "chart.read").unwrap();
         assert_eq!(report["limit"], operation_limit());
@@ -872,6 +942,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(&mut runtime, "on_chart_selected", &json!({"chart_data":null,"raw":{"sentinel":true}}), "chart.read")
             .unwrap_or_else(|| panic!("PDE-R selected-chart callback suspended: {:?}", runtime.error));
@@ -897,6 +968,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let mut chart_data: Value = serde_json::from_str(include_str!("../../prpr/tests/fixtures/rpe-next/chart.json")).unwrap();
         let notes = chart_data["judgeLineList"][0]["notes"].as_array_mut().unwrap();
@@ -994,6 +1066,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let v = invoke(&mut r, "on_chart", &json!({"notes":[{"time":1.0},{"time":1.2},{"time":1.4},{"time":3.0}],"truncated":false}), "chart.read")
             .expect("example chart hook");
@@ -1022,6 +1095,7 @@ mod tests {
                 author: String::new(),
                 description: String::new(),
                 permissions: vec!["chart.read".into()],
+                ui_page: None,
                 settings: json!({}),
                 assets: json!({}),
                 asset_files: BTreeMap::new(),
@@ -1041,6 +1115,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         assert_eq!(invoke(&mut r, "on_chart", &json!({"notes":[1,2,3]}), "chart.read").unwrap()["difficulty"], 6);
         assert!(invoke(&mut r, "on_chart", &json!({}), "result.read").is_none());
@@ -1062,6 +1137,7 @@ mod tests {
                 author: String::new(),
                 description: String::new(),
                 permissions: vec!["chart.read".into()],
+                ui_page: None,
                 settings: json!({}),
                 assets: json!({"model":{"bias":7}}),
                 asset_files: BTreeMap::new(),
@@ -1082,6 +1158,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(&mut runtime, "on_chart_selected", &json!({"features":[5.]}), "chart.read").unwrap();
         assert_eq!(report["difficulty"], 12.0);
@@ -1134,6 +1211,7 @@ mod tests {
                     author: String::new(),
                     description: String::new(),
                     permissions: vec!["chart.read".into()],
+                    ui_page: None,
                     settings: json!({}),
                     assets,
                     asset_files: BTreeMap::new(),
@@ -1147,6 +1225,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(&mut runtime, "on_chart_selected", &ppsr_ctx(&ppsr_names(), vec![json!(0.); 187]), "chart.read")
             .unwrap_or_else(|| panic!("PPSR callback suspended: {:?}", runtime.error));
@@ -1204,6 +1283,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(
             &mut runtime,
@@ -1262,6 +1342,7 @@ mod tests {
             report: Value::Null,
             error: None,
             frame_tick: -1,
+            ui: None,
         };
         let report = invoke(
             &mut runtime,

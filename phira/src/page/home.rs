@@ -12,6 +12,7 @@ use crate::{
     icons::Icons,
     images::Images,
     login::Login,
+    plugins::ui::Destination,
     save_data,
     scene::{check_read_tos_and_policy, ProfileScene, JUST_LOADED_TOS},
     threed::ThreeD,
@@ -46,6 +47,10 @@ pub(crate) mod music_panel;
 
 const BOARD_SWITCH_TIME: f32 = 4.;
 const BOARD_TRANSIT_TIME: f32 = 1.2;
+
+fn visible(component: &str) -> bool {
+    !crate::plugins::ui::hidden("home", component)
+}
 
 type BoldFontUpdateTask = Task<Result<Option<(FontArc, String)>>>;
 
@@ -184,7 +189,9 @@ impl HomePage {
             } else {
                 Some(Task::new(crate::updates::check()))
             },
-            check_bold_font_update_task: {
+            check_bold_font_update_task: if get_data().config.offline_mode {
+                None
+            } else {
                 let cksum = BOLD_FONT_CKSUM.with(|it| it.borrow().clone());
                 Some(Task::new(async move {
                     let resp = send_raw(Client::get("/font-bold").query(&[("cksum", cksum)]).query(&[("new_bold_font", "true")])).await?;
@@ -427,6 +434,10 @@ impl HomePage {
         let top = ui.with_gl(mat, |ui| {
             s.render_fader(ui, |ui| {
                 let top = r.bottom() + 0.02;
+                if !visible("play") {
+                    self.btn_play.invalidate();
+                    return top + 0.03;
+                }
                 let rad = self.btn_play.config.radius;
                 self.btn_play.render_shadow(ui, r, t, |ui, path| {
                     ui.fill_path(&path, semi_black(0.4));
@@ -492,37 +503,99 @@ impl HomePage {
         let music_rect = music_panel::music_slot(ui);
         let mat = self.btn_other_3d.now(ui, Rect::new(0., top - 0.4, 0.83, 0.23), t);
         ui.with_gl(mat, |ui| {
-            text_and_icon(s, ui, r_event, &mut self.btn_event, tl!("event"), *self.icons.medal);
-            text_and_icon(s, ui, r_respack, &mut self.btn_respack, tl!("respack"), *self.icons.respack);
+            if visible("event") {
+                text_and_icon(s, ui, r_event, &mut self.btn_event, tl!("event"), *self.icons.medal);
+            }
+            if visible("respack") {
+                text_and_icon(s, ui, r_respack, &mut self.btn_respack, tl!("respack"), *self.icons.respack);
+            }
 
             s.render_fader(ui, |ui| {
-                let r = r_msg;
-                self.btn_msg.render_shadow(ui, r, t, |ui, path| {
-                    ui.fill_path(&path, semi_black(0.4));
-                    let r = r.feather(-0.01);
-                    ui.fill_rect(r, (*self.icons.msg, r, ScaleType::Fit));
-                    if self.has_new {
-                        let pad = 0.007;
-                        ui.fill_circle(r.right() - pad, r.y + pad, 0.01, RED);
-                    }
-                });
+                if visible("msg") {
+                    let r = r_msg;
+                    self.btn_msg.render_shadow(ui, r, t, |ui, path| {
+                        ui.fill_path(&path, semi_black(0.4));
+                        let r = r.feather(-0.01);
+                        ui.fill_rect(r, (*self.icons.msg, r, ScaleType::Fit));
+                        if self.has_new {
+                            let pad = 0.007;
+                            ui.fill_circle(r.right() - pad, r.y + pad, 0.01, RED);
+                        }
+                    });
+                }
 
-                let r = r_settings;
-                self.btn_settings.render_shadow(ui, r, t, |ui, path| {
-                    ui.fill_path(&path, semi_black(0.4));
-                    let r = r.feather(0.004);
-                    ui.fill_rect(r, (*self.icons.settings, r, ScaleType::Fit));
-                });
+                if visible("settings") {
+                    let r = r_settings;
+                    self.btn_settings.render_shadow(ui, r, t, |ui, path| {
+                        ui.fill_path(&path, semi_black(0.4));
+                        let r = r.feather(0.004);
+                        ui.fill_rect(r, (*self.icons.settings, r, ScaleType::Fit));
+                    });
+                }
             });
         });
         let t = s.t;
         s.fader.render(ui, t, |ui| {
-            self.music_panel.render(ui, music_rect, t, &s.menu_music, &self.icons);
+            if visible("music") {
+                self.music_panel.render(ui, music_rect, t, &s.menu_music, &self.icons);
+            }
         });
     }
 }
 
 impl Page for HomePage {
+    fn plugin_page(&self, s: &SharedState) -> Option<crate::hud::PageId> {
+        #[cfg(feature = "hykb")]
+        if self.update_task.is_some() {
+            return None;
+        }
+        (!self.sf.transiting()
+            && !self.login.is_active()
+            && !self.music_panel.popup_open()
+            && !self.char_screen_p.transiting(s.rt)
+            && self.char_screen_p.now(s.rt) < 1e-2)
+            .then_some(crate::hud::PageId::Home)
+    }
+
+    fn open_destination(&mut self, target: Destination, s: &mut SharedState) -> Result<()> {
+        use Destination::*;
+        if matches!(target, Event | Message) && !check_read_tos_and_policy(true, true) {
+            return Ok(());
+        }
+        if matches!(target, Library | Event | Respack) {
+            button_hit_large();
+        }
+        let page: Box<dyn super::Page> = match target {
+            Profile => {
+                if let Some(me) = &get_data().me {
+                    self.need_back = true;
+                    self.sf.goto(s.t, ProfileScene::new(me.id, self.icons.clone(), s.icons.clone()));
+                } else {
+                    self.login.enter(s.t);
+                }
+                return Ok(());
+            }
+            Library => Box::new(LibraryPage::new(Arc::clone(&self.icons), s.icons.clone())?),
+            Event if get_data().me.is_none() => {
+                self.login.enter(s.t);
+                return Ok(());
+            }
+            Event => Box::new(EventPage::new(Arc::clone(&self.icons), s.icons.clone())),
+            Respack => Box::new(ResPackPage::new(Arc::clone(&self.icons))?),
+            Message => Box::new(MessagePage::new(Arc::clone(&self.icons), s.icons.clone())),
+            Settings => {
+                Box::new(SettingsPage::new(self.icons.icon.clone(), self.icons.lang.clone(), self.icons.search.clone(), self.icons.close.clone()))
+            }
+            Favorites => Box::new(super::FavoritesPage::new(Arc::clone(&self.icons), s.icons.clone(), None, None)),
+            History => Box::new(super::HistoryPage::new()),
+            Replays => Box::new(super::replays::ReplayManager::new(None, false)),
+            Plugins => Box::new(super::plugins::PluginManager::new()),
+            _ => bail!("This navigation action is handled by the menu host"),
+        };
+        self.next_page = Some(NextPage::Overlay(page));
+        Ok(())
+    }
+
     fn label(&self) -> Cow<'static, str> {
         crate::page::HOME_LABEL.into()
     }
@@ -558,7 +631,7 @@ impl Page for HomePage {
             return Ok(true);
         }
         if self.char_screen_p.now(rt) < 1e-2 {
-            if self.music_panel.touch(touch, t, &mut s.menu_music)? {
+            if visible("music") && self.music_panel.touch(touch, t, &mut s.menu_music)? {
                 if let Some(path) = self.music_panel.open_chart.take() {
                     // A fresh launch can play library music before the library
                     // page has populated SharedState's chart cards.
@@ -569,46 +642,32 @@ impl Page for HomePage {
                         self.sf
                             .goto(t, crate::scene::SongScene::new(item, Some(path), self.icons.clone(), s.icons.clone(), Default::default()));
                     } else {
-                        prpr::scene::show_message("当前歌曲的本地谱面已被移除，请刷新谱面库").warn();
+                        prpr::scene::show_message("The local chart for the current song was removed; refresh the chart library").warn();
                     }
                 }
                 return Ok(true);
             }
-            self.btn_play_3d.touch(touch, t);
-            if self.btn_play.touch(touch, t) {
-                button_hit_large();
-                self.next_page = Some(NextPage::Overlay(Box::new(LibraryPage::new(Arc::clone(&self.icons), s.icons.clone())?)));
+            if visible("play") {
+                self.btn_play_3d.touch(touch, t);
+            }
+            if visible("play") && self.btn_play.touch(touch, t) {
+                self.open_destination(Destination::Library, s)?;
                 return Ok(true);
             }
-            if self.btn_event.touch(touch, t) {
-                if check_read_tos_and_policy(true, true) {
-                    button_hit_large();
-                    if get_data().me.is_none() {
-                        self.login.enter(t);
-                    } else {
-                        self.next_page = Some(NextPage::Overlay(Box::new(EventPage::new(Arc::clone(&self.icons), s.icons.clone()))));
-                    }
-                }
+            if visible("event") && self.btn_event.touch(touch, t) {
+                self.open_destination(Destination::Event, s)?;
                 return Ok(true);
             }
-            if self.btn_respack.touch(touch, t) {
-                button_hit_large();
-                self.next_page = Some(NextPage::Overlay(Box::new(ResPackPage::new(Arc::clone(&self.icons))?)));
+            if visible("respack") && self.btn_respack.touch(touch, t) {
+                self.open_destination(Destination::Respack, s)?;
                 return Ok(true);
             }
-            if self.btn_msg.touch(touch, t) {
-                if check_read_tos_and_policy(true, true) {
-                    self.next_page = Some(NextPage::Overlay(Box::new(MessagePage::new(Arc::clone(&self.icons), s.icons.clone()))));
-                }
+            if visible("msg") && self.btn_msg.touch(touch, t) {
+                self.open_destination(Destination::Message, s)?;
                 return Ok(true);
             }
-            if self.btn_settings.touch(touch, t) {
-                self.next_page = Some(NextPage::Overlay(Box::new(SettingsPage::new(
-                    self.icons.icon.clone(),
-                    self.icons.lang.clone(),
-                    self.icons.search.clone(),
-                    self.icons.close.clone(),
-                ))));
+            if visible("settings") && self.btn_settings.touch(touch, t) {
+                self.open_destination(Destination::Settings, s)?;
                 return Ok(true);
             }
         } else {
@@ -664,13 +723,8 @@ impl Page for HomePage {
                 return Ok(true);
             }
         }
-        if self.btn_user.touch(touch, t) {
-            if let Some(me) = &get_data().me {
-                self.need_back = true;
-                self.sf.goto(t, ProfileScene::new(me.id, self.icons.clone(), s.icons.clone()));
-            } else {
-                self.login.enter(t);
-            }
+        if visible("user") && self.btn_user.touch(touch, t) {
+            self.open_destination(Destination::Profile, s)?;
             return Ok(true);
         }
         #[cfg(feature = "hykb")]
@@ -678,7 +732,7 @@ impl Page for HomePage {
             let _ = open_url("https://beian.miit.gov.cn/#/home");
             return Ok(true);
         }
-        if self.char_btn.touch(touch) {
+        if visible("char_illu") && self.char_btn.touch(touch) {
             self.toggle_character_details(rt);
             return Ok(true);
         }
@@ -864,7 +918,7 @@ impl Page for HomePage {
                         if get_data().ignored_pro_release.as_deref() != Some(ver.tag_name.as_str()) {
                             Dialog::plain(
                                 tl!("update", "version" => ver.tag_name.trim_start_matches('v').to_string()),
-                                tl!("update-desc", "date" => ver.published_at.as_deref().unwrap_or("").get(..10).unwrap_or("").to_string(), "desc" => ver.body.as_deref().unwrap_or("新版本已发布")),
+                                tl!("update-desc", "date" => ver.published_at.as_deref().unwrap_or("").get(..10).unwrap_or("").to_string(), "desc" => ver.body.as_deref().unwrap_or("A new version is out")),
                             )
                             .buttons(vec![
                                 ttl!("cancel").into_owned(),
@@ -957,6 +1011,10 @@ impl Page for HomePage {
 
         let cp = self.char_screen_p.now(rt);
         s.render_fader(ui, |ui| {
+            if !visible("char_illu") {
+                self.char_btn.cancel();
+                return;
+            }
             // HUD 自定义：立绘（锚在左下，换宽高比时贴合底边）。
             const SLOT_CHAR_ILLU: crate::hud::SlotDef =
                 crate::hud::SlotDef::at("char_illu", crate::hud::Anchor::BottomLeft, [0.5, 0.97], [1., 1.7], crate::hud::Cap(true, true, true));
@@ -1084,6 +1142,10 @@ impl Page for HomePage {
 
         s.fader.roll_back();
         s.render_fader(ui, |ui| {
+            if !visible("user") {
+                self.btn_user.invalidate();
+                return;
+            }
             let rad = 0.05;
             let ct = (0.92, -ui.top + 0.08);
             self.btn_user.config.radius = rad;
@@ -1144,7 +1206,7 @@ impl Page for HomePage {
     }
 
     fn render_top(&mut self, ui: &mut Ui, s: &mut SharedState) -> Result<()> {
-        if self.char_screen_p.now(s.rt) < 1e-2 && !self.sf.transiting() {
+        if visible("music") && self.char_screen_p.now(s.rt) < 1e-2 && !self.sf.transiting() {
             let fallback = if s.menu_music.loading() {
                 tl!("music-loading")
             } else {
@@ -1183,11 +1245,11 @@ mod character_tests {
     fn local_edits_survive_saved_data_reload_and_a_different_remote_character() {
         let mut data = Data::default();
         let mut character = Character::default();
-        edit_character(&mut character, &mut data, "character-name", "自定义名称".into());
+        edit_character(&mut character, &mut data, "character-name", "Custom name".into());
         edit_character(&mut character, &mut data, "character-name-en", "Local name".into());
         edit_character(&mut character, &mut data, "character-artist", "Artist".into());
         edit_character(&mut character, &mut data, "character-designer", "Designer".into());
-        edit_character(&mut character, &mut data, "character-intro", "第一行\n第二行".into());
+        edit_character(&mut character, &mut data, "character-intro", "First line\nSecond line".into());
 
         let restored: Data = serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
         let mut remote = Character::default();
@@ -1195,10 +1257,10 @@ mod character_tests {
         remote.intro = "Remote introduction".into();
         let displayed = displayed_character(&restored, Some(remote), true);
         assert_eq!(displayed.id, "new_character");
-        assert_eq!(displayed.name, "自定义名称");
+        assert_eq!(displayed.name, "Custom name");
         assert_eq!(displayed.name_en_override.as_deref(), Some("Local name"));
         assert_eq!(displayed.artist, "Artist");
         assert_eq!(displayed.designer, "Designer");
-        assert_eq!(displayed.intro, "第一行\n第二行");
+        assert_eq!(displayed.intro, "First line\nSecond line");
     }
 }
